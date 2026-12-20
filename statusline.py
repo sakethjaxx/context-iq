@@ -1,36 +1,35 @@
+"""Claude Code status line. Standard library only, since it runs after every message."""
 import json
-import os
+import sys
 
-STATE_FILE = os.path.expanduser("~/.claude/context-iq-state.json")
+import snapshot
+from meter import SessionStats
+
+ICONS = {"fresh": ("\U0001F7E2", "OK"), "warm": ("\U0001F7E1", "WARN"),
+         "strained": ("\U0001F7E0", "HIGH"), "critical": ("\U0001F534", "CRIT")}
 
 
-def emit(text: str, fallback: str) -> None:
+def render(snap: dict) -> tuple[str, str]:
+    live, window = snap["live_context_tokens"], snap["context_window"]
+    if not window or not live:
+        return "\U0001F9E0 ContextIQ ready", "ContextIQ ready"
+    stats = SessionStats(model=snap["model"] or "unknown", window=window)
+    stats.update_live_context(live)
+    text = f"{100 * live / window:.0f}% context | {live:,} of {window:,} | score {stats.context_pressure_score:.0f}"
+    icon, plain = ICONS[stats.status]
+    return f"{icon} {text}", f"{plain} {text}"
+
+
+def main() -> None:
     try:
-        print(text, end="")
+        fancy, plain = render(snapshot.save(json.load(sys.stdin)))
+    except Exception:  # a status line must never break the session
+        fancy = plain = "ContextIQ: no data"
+    try:
+        print(fancy)
     except UnicodeEncodeError:
-        print(fallback, end="")
+        print(plain)
 
 
-try:
-    with open(STATE_FILE, encoding="utf-8") as f:
-        state = json.load(f)
-
-    score = state.get("context_pressure_score", 100)
-    tokens = state.get("total_tokens", 0)
-    status = state.get("status", "fresh").upper()
-    turns = state.get("turns", 0)
-    icons = {
-        "FRESH": ("\U0001F7E2", "OK"),
-        "WARM": ("\U0001F7E1", "WARN"),
-        "STRAINED": ("\U0001F7E0", "HIGH"),
-        "CRITICAL": ("\U0001F534", "CRIT"),
-    }
-    icon, fallback_icon = icons.get(status, ("\U0001F7E2", "OK"))
-    emit(
-        f"{icon} IQ:{score:.0f} | {tokens:,}tok | {turns}turns",
-        f"{fallback_icon} IQ:{score:.0f} | {tokens:,}tok | {turns}turns",
-    )
-except FileNotFoundError:
-    emit("\U0001F9E0 ContextIQ ready", "ContextIQ ready")
-except Exception:
-    emit("\U0001F9E0 --", "--")
+if __name__ == "__main__":
+    main()

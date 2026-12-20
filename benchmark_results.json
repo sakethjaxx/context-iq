@@ -1,0 +1,23 @@
+{
+  "claude_code": "2.1.353 (Claude Code)",
+  "accuracy": {
+    "responses": 12,
+    "transcript_rows": 35,
+    "true_total_tokens": 926922,
+    "total_error_percent": {
+      "sum_every_row": 184.0,
+      "this_version": 0.0
+    },
+    "live_context_max_error_tokens": 0,
+    "previous_smoothing_error_points": {
+      "most_under": -12.7,
+      "most_over": 39.8
+    }
+  },
+  "latency": {
+    "parse_1_mb_ms": 1.2,
+    "parse_10_mb_ms": 11.9,
+    "parse_100_mb_ms": 102.2,
+    "statusline_process_ms": 50.0
+  }
+}

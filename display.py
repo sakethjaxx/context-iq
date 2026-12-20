@@ -47,13 +47,13 @@ def render_meter_panel(stats: SessionStats) -> Panel:
     pressure_bar = _bar(int(bar_width * pressure), bar_width, "red")
 
     content = Text.from_markup(
-        f"[bold]Intelligence Score[/bold]\n"
+        f"[bold]Context Headroom Score[/bold]\n"
         f"{score_bar} [{color}]{score:.0f}/100 {status}[/{color}]\n\n"
         f"[bold]Context Pressure[/bold]\n"
         f"{pressure_bar} {pressure * 100:.1f}% of {stats.context_window // 1000}k window\n"
         f"[dim]{stats.usable_window - stats.live_context_tokens:,} tokens remaining[/dim]"
     )
-    return Panel(content, title="Intelligence Meter", border_style=color)
+    return Panel(content, title="Context Meter", border_style=color)
 
 
 def print_response(text: str):

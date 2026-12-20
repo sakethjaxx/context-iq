@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal
 
 MODEL_CONTEXT_WINDOWS = {
@@ -21,73 +21,57 @@ MODEL_CONTEXT_WINDOWS = {
 }
 DEFAULT_CONTEXT_WINDOW = 128_000
 RESPONSE_RESERVE = 4_096
-COMPACTION_DROP_THRESHOLD = 0.30
-EMA_ALPHA = 0.5  # weight of newest turn in rolling average
+LARGE_CONTEXT_WINDOW = 1_000_000
 
-# Logistic scoring curve: plateau 0-40%, noticeable 40-70%, sharp 70-90%, cliff 90%+
+# Logistic heuristic: plateau to about 40%, sharp past 70%. It measures how full
+# the window is. It is NOT a validated measure of answer quality.
 _SCORE_K = 14       # steepness
 _SCORE_C = 0.78     # inflection point (78% pressure)
 _SCORE_LO = 1 / (1 + math.exp(_SCORE_K * (1.0 - _SCORE_C)))
 _SCORE_HI = 1 / (1 + math.exp(_SCORE_K * (0.0 - _SCORE_C)))
 
 
+def assumed_window(model: str | None, live_tokens: int = 0) -> int:
+    """Best guess when Claude Code has not told us the real window size."""
+    is_claude = (model or "").startswith("claude")
+    window = MODEL_CONTEXT_WINDOWS.get(model, 200_000 if is_claude else DEFAULT_CONTEXT_WINDOW)
+    # Holding more tokens than the window is impossible, so it must be the large variant.
+    return LARGE_CONTEXT_WINDOW if is_claude and live_tokens > window else window
+
+
 @dataclass
 class SessionStats:
     model: str
     turns: int = 0
-    # Cumulative — use for cost/spend tracking
+    # Cumulative: use for spend tracking
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
-    # Live — effective_input (incl. cache) + output; use for health/pressure
+    # Tokens in the window right now: input + cache + output of the last response
     live_context_tokens: int = 0
-    _prev_live_context_tokens: int = field(default=0, repr=False)
-    _ema_live_context: float = field(default=0.0, repr=False)
+    window: int | None = None  # exact size when known, else looked up by model
 
     def update_live_context(self, new_tokens: int) -> None:
-        self._prev_live_context_tokens = self.live_context_tokens
         self.live_context_tokens = new_tokens
-        if self._ema_live_context == 0.0:
-            self._ema_live_context = float(new_tokens)
-        else:
-            self._ema_live_context = EMA_ALPHA * new_tokens + (1 - EMA_ALPHA) * self._ema_live_context
 
     @property
     def total_tokens(self) -> int:
         return self.total_input_tokens + self.total_output_tokens
 
     @property
-    def context_window_known(self) -> bool:
-        return self.model in MODEL_CONTEXT_WINDOWS
-
-    @property
     def context_window(self) -> int:
-        return MODEL_CONTEXT_WINDOWS.get(self.model, DEFAULT_CONTEXT_WINDOW)
+        return self.window or assumed_window(self.model, self.live_context_tokens)
 
     @property
     def usable_window(self) -> int:
         return self.context_window - RESPONSE_RESERVE
 
     @property
-    def raw_pressure(self) -> float:
-        """Single-turn snapshot pressure, no smoothing."""
-        return min(1.0, self.live_context_tokens / self.usable_window)
-
-    @property
     def context_pressure(self) -> float:
-        """EMA-smoothed pressure — use for scoring to reduce turn-to-turn volatility."""
-        ema = self._ema_live_context if self._ema_live_context > 0 else float(self.live_context_tokens)
-        return min(1.0, ema / self.usable_window)
-
-    @property
-    def confidence(self) -> Literal["high", "medium", "low"]:
-        if not self.context_window_known:
-            return "medium"
-        prev = self._prev_live_context_tokens
-        if prev > 0 and self.live_context_tokens < prev * (1 - COMPACTION_DROP_THRESHOLD):
-            return "low"
-        return "high"
+        """Share of the usable window in use. Not smoothed: an average lags, so it
+        reads low while context grows and stays high after a compaction."""
+        return min(1.0, self.live_context_tokens / self.usable_window)
 
     @property
     def context_pressure_score(self) -> float:

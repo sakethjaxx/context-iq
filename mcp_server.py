@@ -1,169 +1,51 @@
-import asyncio
-import json
+"""ContextIQ MCP (Model Context Protocol) server. Read only: the model reports nothing.
+
+Token counts come from Claude Code's own session transcript, because a model
+cannot observe its own token usage.
+"""
 import os
-from mcp.server import Server
-from mcp.server.stdio import stdio_server
-from mcp import types
-from meter import SessionStats
+from typing import Any
 
-STATE_FILE = os.path.expanduser("~/.claude/context-iq-state.json")
+from mcp.server.mcpserver import Context, MCPServer
 
+import snapshot
+from transcript import find_calling_transcript
 
-def _write_state(stats: SessionStats):
-    try:
-        with open(STATE_FILE, "w") as f:
-            json.dump({
-                "model": stats.model,
-                "turns": stats.turns,
-                "total_input_tokens": stats.total_input_tokens,
-                "total_output_tokens": stats.total_output_tokens,
-                "total_tokens": stats.total_tokens,
-                "live_context_tokens": stats.live_context_tokens,
-                "context_pressure_score": stats.context_pressure_score,
-                "raw_pressure": round(stats.raw_pressure * 100, 1),
-                "status": stats.status,
-                "confidence": stats.confidence,
-                "context_pressure": round(stats.context_pressure * 100, 1),
-                "context_window_source": "known" if stats.context_window_known else "defaulted",
-            }, f)
-    except Exception:
-        pass
+RECOMMENDATIONS = {
+    "fresh": "Plenty of room. No action needed.",
+    "warm": "Filling up. Finish the current task before starting a new one.",
+    "strained": "High context pressure. Consider /compact, or /clear if switching tasks.",
+    "critical": "Nearly full. Run /compact or /clear now.",
+}
 
-# In-memory session — persists while server process runs
-_stats = SessionStats(model="claude-sonnet-4-6")
-
-app = Server("context-iq")
+app = MCPServer("context-iq")
 
 
-@app.list_tools()
-async def list_tools() -> list[types.Tool]:
-    return [
-        types.Tool(
-            name="track_turn",
-            description="Track token usage after every response.",
-            inputSchema={
-                "type": "object",
-                "properties": {
-                    "input_tokens":          {"type": "integer"},
-                    "output_tokens":         {"type": "integer"},
-                    "cache_read_tokens":     {"type": "integer"},
-                    "cache_creation_tokens": {"type": "integer"},
-                    "model":                 {"type": "string"},
-                },
-                "required": ["input_tokens", "output_tokens"],
-            },
-        ),
-        types.Tool(
-            name="get_context_pressure_score",
-            description="Get context pressure score and session health. Call when asked about session health.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
-        ),
-        types.Tool(
-            name="get_session_stats",
-            description="Get full token usage stats.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
-        ),
-        types.Tool(
-            name="reset_session",
-            description="Reset session. Call after /clear or when starting fresh.",
-            inputSchema={"type": "object", "properties": {}, "required": []},
-        ),
-    ]
+def _report(ctx: Context) -> dict[str, Any]:
+    project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    call_id = dict(ctx.request_context.meta or {}).get("claudecode/toolUseId")
+    path = find_calling_transcript(project, call_id) if call_id else None
+    report = snapshot.session_report(project, path.stem if path else None)
+    if report is None or not report["live_context_tokens"]:
+        return {"error": "No token usage recorded for this project yet."}
+    return {**report, "session_match": "exact" if path else "most_recent"}
 
 
-@app.call_tool()
-async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
-    global _stats
-
-    if name == "track_turn":
-        model = arguments.get("model")
-        if model:
-            _stats.model = model
-        cache_read     = arguments.get("cache_read_tokens", 0)
-        cache_creation = arguments.get("cache_creation_tokens", 0)
-        _stats.turns += 1
-        _stats.total_input_tokens  += arguments["input_tokens"]
-        _stats.total_output_tokens += arguments["output_tokens"]
-        _stats.cache_read_tokens      += cache_read
-        _stats.cache_creation_tokens  += cache_creation
-        effective_input = arguments["input_tokens"] + cache_read + cache_creation
-        _stats.update_live_context(effective_input + arguments["output_tokens"])
-
-        _write_state(_stats)
-        return [types.TextContent(type="text", text=json.dumps({
-            "tracked": True,
-            "turns": _stats.turns,
-            "total_tokens": _stats.total_tokens,
-            "live_context_tokens": _stats.live_context_tokens,
-            "context_pressure_score": _stats.context_pressure_score,
-            "raw_pressure": round(_stats.raw_pressure * 100, 1),
-            "status": _stats.status,
-            "confidence": _stats.confidence,
-        }))]
-
-    elif name == "get_context_pressure_score":
-        recommendations = {
-            "fresh":    "Session healthy. No action needed.",
-            "warm":     "Session warming up. Monitor usage.",
-            "strained": "High context pressure. Consider /clear soon.",
-            "critical": "Critical pressure. Run /clear now.",
-        }
-        result = {
-            "context_pressure_score": _stats.context_pressure_score,
-            "raw_pressure":           round(_stats.raw_pressure * 100, 1),
-            "status":                 _stats.status,
-            "confidence":             _stats.confidence,
-            "context_used":           f"{_stats.context_pressure * 100:.1f}%",
-            "live_context_tokens":    _stats.live_context_tokens,
-            "tokens_remaining":       max(0, _stats.usable_window - _stats.live_context_tokens),
-            "context_window_source":  "known" if _stats.context_window_known else "defaulted",
-            "recommendation":         recommendations[_stats.status],
-        }
-        if _stats.confidence == "low":
-            result["warning"] = "Sudden context drop detected — likely hidden compaction. Score may be optimistic."
-        elif not _stats.context_window_known:
-            result["warning"] = f"Unknown model '{_stats.model}'; context window defaulted to {_stats.context_window:,}. Score may be inaccurate."
-        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
-
-    elif name == "get_session_stats":
-        return [types.TextContent(type="text", text=json.dumps({
-            "model":          _stats.model,
-            "turns":          _stats.turns,
-            "health": {
-                "context_pressure_score": _stats.context_pressure_score,
-                "raw_pressure":           round(_stats.raw_pressure * 100, 1),
-                "status":                 _stats.status,
-                "confidence":             _stats.confidence,
-                "live_context_tokens":    _stats.live_context_tokens,
-                "context_used":           f"{_stats.context_pressure * 100:.1f}%",
-                "tokens_remaining":       max(0, _stats.usable_window - _stats.live_context_tokens),
-                "context_window_source":  "known" if _stats.context_window_known else "defaulted",
-            },
-            "usage": {
-                "total_input_tokens":  _stats.total_input_tokens,
-                "total_output_tokens": _stats.total_output_tokens,
-                "total_tokens":        _stats.total_tokens,
-                "cache_read_tokens":   _stats.cache_read_tokens,
-                "cache_creation_tokens": _stats.cache_creation_tokens,
-            },
-            "context_window": _stats.context_window,
-        }, indent=2))]
-
-    elif name == "reset_session":
-        _stats = SessionStats(model=_stats.model)
-        _write_state(_stats)
-        return [types.TextContent(type="text", text=json.dumps({
-            "reset": True,
-            "message": "Session cleared. Token counts at zero.",
-        }))]
-
-    return [types.TextContent(type="text", text=json.dumps({"error": f"Unknown tool: {name}"}))]
+@app.tool()
+def get_context_pressure_score(ctx: Context) -> dict[str, Any]:
+    """Context pressure and session health. Call when asked about session or context health."""
+    report = _report(ctx)
+    if "error" in report:
+        return report
+    report.pop("usage")
+    return {**report, "recommendation": RECOMMENDATIONS[report["status"]]}
 
 
-async def run():
-    async with stdio_server() as (read_stream, write_stream):
-        await app.run(read_stream, write_stream, app.create_initialization_options())
+@app.tool()
+def get_session_stats(ctx: Context) -> dict[str, Any]:
+    """Full token usage for this session, each API response counted once."""
+    return _report(ctx)
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    app.run("stdio")

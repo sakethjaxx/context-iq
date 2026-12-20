@@ -1,107 +1,53 @@
-# 🧠 ContextIQ
+# ContextIQ
 
-> Know when your AI is losing its mind — before it does.
-
-ContextIQ tracks token usage and shows a live **Intelligence Meter** for your AI sessions. As context fills up, response quality silently degrades. ContextIQ makes that visible.
-
-**Free. Open source. No paid API required.**
-
----
-
-## How it works
+See exactly how full your Claude Code context window is, live, with numbers read from Claude Code itself.
 
 ```
-🟢 IQ:83 | 12,450tok | 4turns          ← live status bar in Claude Code
+🟢 32% context | 64,089 of 200,000 | score 100
 ```
 
-- Tracks tokens every turn automatically
-- Intelligence score (0–100) shows context pressure
-- Warns before your session gets dumb
-- Works as standalone chat OR plugged into Claude Code / Desktop
+**Free. Open source. No API (Application Programming Interface) key. No extra model calls.**
 
----
+## Why this exists
 
-## Modes
+A language model cannot see its own token usage, so asking it to report counts gives you guesses. Adding up the session log does not work either: Claude Code writes one row per content block, and each row repeats the usage of the whole response.
 
-| Mode | Best for | API key needed? |
-|------|---------|-----------------|
-| **MCP server** | Claude Code CLI, Claude Desktop, VSCode | No |
-| **Standalone chat** | Anyone, any terminal | Yes (Groq, free) |
+| Method, graded against known usage | Error in total tokens |
+|---|---|
+| Add up every row of the session log | +184% |
+| **ContextIQ** | **0%** |
 
----
+That is one scripted session of 12 responses with parallel tool calls and one compaction, run through the real Claude Code binary (2.1.353) against a local stub model. The size of the row summing error depends on how many tool calls run in parallel. Reproduce it with `python benchmark.py`.
 
-## Option A — MCP Server (recommended, no API key)
-
-Works with your existing Claude subscription.
-
-### 1. Clone & run setup
+## Option A: Claude Code (no API key)
 
 ```bash
 git clone https://github.com/sakethjaxx/context-iq.git
 cd context-iq
-pip install -r requirements.txt
 python setup.py
 ```
 
-`setup.py` registers the MCP server automatically and prints the two manual steps below.
+`setup.py` installs dependencies, registers the MCP (Model Context Protocol) server, and prints a block to paste into `~/.claude/settings.json`. Restart Claude Code and the status line appears.
 
-### 2. Add to `~/.claude/settings.json`
+Then ask "check my context health" at any time, or run `python watch.py` in a second terminal for a live dashboard.
 
-Open `~/.claude/settings.json` and add:
+**Upgrading?** Delete the old "Auto Token Tracking" block from `~/.claude/CLAUDE.md`. The `track_turn` tool no longer exists.
 
-```json
-{
-  "permissions": {
-    "allow": ["mcp__context-iq__*"]
-  },
-  "statusLine": {
-    "type": "command",
-    "command": "python /path/to/context-iq/statusline.py",
-    "refreshInterval": 10
-  }
-}
-```
+### How it works
 
-> **Windows path example:** `"python C:\\Users\\you\\context-iq\\statusline.py"`
+| Piece | Source of truth |
+|---|---|
+| Tokens in context | Last main response in the session transcript, or the status line input |
+| Window size | Status line input from Claude Code. Labeled `assumed` if the status line is off |
+| Which session | The transcript that contains this exact tool call, so parallel sessions never mix |
+| Compaction | The `compact_boundary` row Claude Code writes |
 
-### 3. Add to `~/.claude/CLAUDE.md`
+### MCP tools
 
-Create `~/.claude/CLAUDE.md` (or append to existing) and add:
-
-```markdown
-# ContextIQ — Auto Token Tracking
-
-After EVERY response you give, call the `context-iq__track_turn` MCP tool with:
-- `input_tokens`: your input token count for this turn
-- `output_tokens`: your output token count for this turn
-- `model`: your model name
-
-When the user asks "check context", "session health", or "intelligence score" — call
-`context-iq__get_intelligence_score` and show the result.
-
-When the user runs /clear or says "reset session" — call `context-iq__reset_session`.
-```
-
-### 4. Restart Claude Code
-
-Status bar appears:
-```
-🟢 IQ:100 | 0tok | 0turns
-```
-
-### 5. Ask anytime
-
-```
-check my context health
-```
-```
-what's my intelligence score
-```
-```
-session stats
-```
-
----
+| Tool | Returns |
+|---|---|
+| `get_context_pressure_score` | Percent used, tokens remaining, status, recommendation |
+| `get_session_stats` | The same plus token totals by type, each response counted once |
 
 ## Option B — Standalone Chat (Groq, free tier)
 
@@ -139,33 +85,11 @@ python main.py
 
 ---
 
-## What you see (standalone chat)
-
-```
-ContextIQ  model: llama-3.3-70b-versatile
-Type /help for commands.
-
-You> explain black holes
-
-╭─ Assistant ─────────────────────────────────────────────────╮
-│ A black hole is a region of spacetime where gravity is so   │
-│ strong that nothing — not even light — can escape...        │
-╰─────────────────────────────────────────────────────────────╯
-
-╭─ Session Stats ──────╮  ╭─ Intelligence Meter ──────────────────────────────╮
-│ Model   llama-3.3-70b│  │ Intelligence Score                                │
-│ Turns   3            │  │ ████████████████████████░░░░░░░░░░░░ 83/100 FRESH  │
-│ Input   9,240        │  │                                                   │
-│ Output  2,105        │  │ Context Pressure                                  │
-│ Total   11,345       │  │ ████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ 7.2% of 128k │
-╰──────────────────────╯  ╰───────────────────────────────────────────────────╯
-```
-
 ### Commands
 
 | Command | What it does |
 |---------|-------------|
-| `/stats` | Token counts + intelligence meter |
+| `/stats` | Token counts + context meter |
 | `/reset` | Clear history, reset count |
 | `/model` | Show active model |
 | `/help` | Show all commands |
@@ -173,28 +97,23 @@ You> explain black holes
 
 ---
 
-## Intelligence Meter explained
+## What the score means
 
-Quality degrades non-linearly — fine until ~50% full, then drops fast.
+The score is a heuristic for how much room is left. It is **not** a validated measure of answer quality.
 
 | Score | Status | What to do |
 |-------|--------|------------|
-| 70–100 | 🟢 FRESH | Keep going |
-| 40–69 | 🟡 WARM | Monitor usage |
-| 15–39 | 🟠 STRAINED | Consider `/reset` or `/clear` |
-| 0–14 | 🔴 CRITICAL | Reset now |
+| 70 to 100 | 🟢 FRESH | Keep going |
+| 40 to 69 | 🟡 WARM | Finish the current task first |
+| 15 to 39 | 🟠 STRAINED | Consider `/compact` or `/clear` |
+| 0 to 14 | 🔴 CRITICAL | Compact or clear now |
 
----
+## Limits
 
-## Platform support
-
-| Platform | Auto tracking | Live status bar | On-demand check |
-|----------|--------------|-----------------|-----------------|
-| Claude Code CLI | ✅ | ✅ | ✅ |
-| Claude Desktop | ✅ | ❌ | ✅ |
-| VSCode extension | ✅ | ❌ | ✅ |
-
-The status bar is a Claude Code CLI feature. Desktop and VSCode support tracking and on-demand checks via MCP tools.
+* Works with Claude Code sessions. Claude Desktop chats write no transcript, so there is nothing to read.
+* The transcript format is not a documented interface and may change. The end to end tests run against the installed binary to catch that.
+* Right after a compaction the count is a lower bound until the next response, and is flagged `live_is_estimate`.
+* Subagents have their own context windows and are not included.
 
 ---
 
@@ -251,26 +170,15 @@ Add it to `get_provider()` and send a PR.
 
 ---
 
-## Project structure
+## Tests
 
-```
-context-iq/
-├── setup.py         # one-command setup for new users
-├── main.py          # standalone chat loop
-├── chat.py          # ChatSession wrapper
-├── providers.py     # GroqProvider, ClaudeProvider, BaseProvider
-├── meter.py         # intelligence score algorithm
-├── display.py       # rich terminal UI
-├── mcp_server.py    # MCP server (no API key needed)
-├── statusline.py    # status bar script for Claude Code
-├── CLAUDE.md        # copy to ~/.claude/CLAUDE.md for auto-tracking
-├── requirements.txt
-├── .env.example
-└── LICENSE          # MIT
+```bash
+pip install pytest
+python -m pytest
 ```
 
----
+The end to end tests run the real `claude` binary against a local stub, cost nothing, and are skipped if it is not installed.
 
 ## License
 
-MIT — free to use, modify, and distribute.
+MIT

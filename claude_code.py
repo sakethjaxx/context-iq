@@ -35,6 +35,7 @@ _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 STATE_MAX_AGE = 14 * 24 * 3600
 _TAIL_CHUNK = 64 * 1024
 _TAIL_LIMIT = 16 * 1024 * 1024
+_CALL_TAIL = 1024 * 1024
 
 ICONS = {"fresh": "\U0001F7E2", "warm": "\U0001F7E1", "strained": "\U0001F7E0", "critical": "\U0001F534"}
 BRAIN = "\U0001F9E0"
@@ -76,6 +77,35 @@ def latest_transcript_for_cwd(cwd: str):
         return None
     matches = glob.glob(os.path.join(config_dir(), "projects", project_key(cwd), "*.jsonl"))
     return max(matches, key=_mtime) if matches else None
+
+
+def transcript_for_call(cwd: str, tool_use_id: str, timeout: float = 1.0):
+    """Transcript of the session that made this tool call, or None.
+
+    Claude Code saves a response shortly after it starts the response's tools
+    (84 ms measured on 2.1.353), so wait for the row. Matching on the call id
+    also picks the right session when several run in the same project.
+    """
+    if not (cwd and tool_use_id):
+        return None
+    needle = json.dumps(tool_use_id).encode()
+    folders = {os.path.join(config_dir(), "projects", project_key(p)) for p in (cwd, os.path.realpath(cwd))}
+    deadline = time.monotonic() + timeout
+    while True:
+        paths = [p for folder in folders for p in glob.glob(os.path.join(folder, "*.jsonl"))]
+        for path in sorted(paths, key=_mtime, reverse=True)[:20]:
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(max(0, os.path.getsize(path) - _CALL_TAIL))
+                    rows = fh.read().split(b"\n")
+            except OSError:
+                continue
+            # A bookkeeping row carries the id before the usage row lands: require both.
+            if any(needle in row and b'"usage"' in row for row in rows):
+                return path
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.02)
 
 
 def _mtime(path: str) -> float:

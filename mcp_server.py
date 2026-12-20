@@ -18,6 +18,14 @@ import time
 import claude_code as cc
 from meter import RECOMMENDATIONS, SessionStats
 
+try:
+    from mcp.server.mcpserver import Context, MCPServer as Server   # mcp >= 2
+except ImportError:
+    try:
+        from mcp.server.fastmcp import Context, FastMCP as Server   # mcp 1.x
+    except ImportError:  # the module stays importable without mcp
+        Context = Server = None
+
 FRESH_SECONDS = 6 * 3600
 NOT_NEEDED = ("Not needed in Claude Code: ContextIQ reads exact usage from the session. "
               "Remove any CLAUDE.md instruction that calls track_turn after every reply.")
@@ -25,9 +33,20 @@ NOT_NEEDED = ("Not needed in Claude Code: ContextIQ reads exact usage from the s
 _estimate = SessionStats(model="unknown")
 
 
-def claude_code_snapshot(cwd: str = None):
-    """Exact snapshot of the latest Claude Code session in this project, if any."""
-    cwd = cwd or os.getcwd()
+def _call_id(ctx) -> str:
+    """The id Claude Code gave this tool call, or an empty string for other clients."""
+    meta = ctx.request_context.meta
+    fields = meta if isinstance(meta, dict) else getattr(meta, "model_extra", None) or {}
+    return fields.get("claudecode/toolUseId") or ""
+
+
+def claude_code_snapshot(cwd: str = None, call_id: str = ""):
+    """Exact snapshot of the calling Claude Code session, else the project's latest one."""
+    cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    calling = cc.transcript_for_call(cwd, call_id)
+    if calling:
+        sid = os.path.splitext(os.path.basename(calling))[0]
+        return cc.resolve_snapshot(sid, transcript_path=calling, cwd=cwd)
     state = cc.latest_state(cwd=cwd, max_age=FRESH_SECONDS)
     sid = state["session_id"] if state else None
     if not sid:
@@ -81,13 +100,13 @@ def _estimated_health() -> dict:
     return result
 
 
-def context_health() -> dict:
-    snap = claude_code_snapshot()
+def context_health(call_id: str = "") -> dict:
+    snap = claude_code_snapshot(call_id=call_id)
     return _exact_health(snap) if snap else _estimated_health()
 
 
-def session_stats() -> dict:
-    snap = claude_code_snapshot()
+def session_stats(call_id: str = "") -> dict:
+    snap = claude_code_snapshot(call_id=call_id)
     if snap:
         return {"health": _exact_health(snap), "last_reply_output_tokens": snap.output_tokens,
                 "window_source": snap.window_source, "cwd": snap.cwd}
@@ -128,22 +147,20 @@ def reset_session() -> dict:
 
 
 def build_server():
-    try:
-        from mcp.server.mcpserver import MCPServer as Server   # mcp >= 2
-    except ImportError:
-        from mcp.server.fastmcp import FastMCP as Server       # mcp 1.x
+    if Server is None:
+        raise ImportError("The ContextIQ MCP server needs the mcp package: pip install mcp")
     server = Server("context-iq")
 
     @server.tool(name="get_context_pressure_score",
                  description="ContextIQ health for this session: score 0-100, status (fresh/warm/strained/"
                              "critical), tokens in context and a recommendation. Call when the user asks "
                              "about context, session health or the intelligence score.")
-    def _health() -> str:
-        return json.dumps(context_health(), indent=2)
+    def _health(ctx: Context) -> str:
+        return json.dumps(context_health(_call_id(ctx)), indent=2)
 
     @server.tool(name="get_session_stats", description="Detailed ContextIQ token stats for this session.")
-    def _stats() -> str:
-        return json.dumps(session_stats(), indent=2)
+    def _stats(ctx: Context) -> str:
+        return json.dumps(session_stats(_call_id(ctx)), indent=2)
 
     @server.tool(name="track_turn",
                  description="Only for MCP clients that don't expose token usage (not Claude Code): record "
